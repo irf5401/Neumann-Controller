@@ -44,7 +44,11 @@ LIMITS = {
     "q": (0.1, 16.0),
     "boost": (-20.0, 12.0),
     "logo": (0, 100),
+    "standby_time": (0, 240),
+    "standby_level": (-93, -63),
 }
+METER_FLOOR_DB = -100.0
+METER_SPAN_DB = 100.0
 
 # ---------------------------------------------------------------- 输入电平 → 实际电压换算
 # SSC /m/audio 读物为音箱校准后的输入电平（单位 dB）。
@@ -561,6 +565,8 @@ WRITABLE_PATHS = {
     "/ui/logo/brightness",
     "/device/identify/logo",
     "/device/save_settings",
+    "/device/standby/auto_standby_time",
+    "/device/standby/level",
     "/audio/out/level",
     "/audio/out/delay",
     "/audio/out/phase_correction",
@@ -623,6 +629,8 @@ SNAPSHOT_PATHS = [
     "/device/identity/serial",
     "/device/name",
     "/device/standby/enabled",
+    "/device/standby/auto_standby_time",
+    "/device/standby/level",
     "/ui/logo/brightness",
     "/ui/input_gain",
     "/ui/output_level",
@@ -885,6 +893,17 @@ def run_gui():
             self._meter_peak_hold = 0
             self._meter_dbu_offset = None
             self._meter_txt = None
+            self.standby_enabled = False
+            self.standby_time = 90
+            self.standby_level = -76
+            self.standby_time_saved = 90
+            self.standby_level_saved = -76
+            self.var_stby_time = tk.StringVar(value="90")
+            self.var_stby_level = tk.StringVar(value="-76")
+            self.standby_widgets = []
+            self.standby_labels = []
+            self.standby_entries = []
+            self.standby_buttons = []
 
             # ---------- 实时输入电平表（SSC /m/audio） + 换算后的 dBu / 电压 ----------
             mwrap = tk.Frame(self.frame, bg=CARD)
@@ -898,8 +917,8 @@ def run_gui():
             self.meter_canvas.pack(side="left", padx=(8, 8))
             mc = self.meter_canvas
             mc.create_rectangle(0, 0, 190, 16, fill="#e6edf5", outline="")
-            for db in (-48, -36, -24, -12):
-                tx = int((db + 60) / 60.0 * 190)
+            for db in (-80, -60, -40, -20):
+                tx = int((db - METER_FLOOR_DB) / METER_SPAN_DB * 190)
                 mc.create_line(tx, 0, tx, 16, fill="#ccd7e4")
             self.meter_val_lbl = tk.Label(mrow, text="—", bg=CARD, fg=MUTED, width=8,
                                           anchor="w", font=("Consolas", 10, "bold"))
@@ -912,6 +931,49 @@ def run_gui():
             tk.Label(mwrap, text="※ 电压值按实际型号预存数据换算；电平表长时间无响应，请断电重启音箱",
                      bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8),
                      anchor="w").pack(fill="x", pady=(2, 0))
+
+            # ---------- 自动待机时间 / 触发电平（即时写入并保存） ----------
+            srow = tk.Frame(mwrap, bg=CARD)
+            srow.pack(fill="x", pady=(4, 0))
+            self.standby_badge = tk.Label(srow, text="自动待机 —", bg="#eef1f5", fg=MUTED,
+                                          font=("Microsoft YaHei UI", 8, "bold"), padx=6, pady=1)
+            self.standby_badge.pack(side="left")
+
+            def standby_group(parent, label, var, kind, unit, width=4):
+                lbl = tk.Label(parent, text=label, bg=CARD, fg=MUTED,
+                               font=("Microsoft YaHei UI", 9))
+                lbl.pack(side="left", padx=(10, 2))
+                bm = tk.Button(parent, text="−", width=2, relief="flat", bd=0, bg="#eef1f5",
+                               fg="#9aa6b5", activebackground="#d3e1f5", cursor="hand2",
+                               font=("Microsoft YaHei UI", 9, "bold"),
+                               disabledforeground="#9aa6b5")
+                bm.pack(side="left")
+                bind_hold(bm, lambda k=kind: self.step_standby(k, -1),
+                          on_release=lambda k=kind: self.apply_standby(k))
+                ent = tk.Entry(parent, textvariable=var, width=width, justify="center",
+                               relief="solid", bd=1, highlightthickness=0,
+                               font=("Consolas", 10), disabledbackground="#f1f3f6",
+                               disabledforeground="#9aa6b5")
+                ent.pack(side="left", padx=2)
+                bp = tk.Button(parent, text="+", width=2, relief="flat", bd=0, bg="#eef1f5",
+                               fg="#9aa6b5", activebackground="#d3e1f5", cursor="hand2",
+                               font=("Microsoft YaHei UI", 9, "bold"),
+                               disabledforeground="#9aa6b5")
+                bp.pack(side="left")
+                bind_hold(bp, lambda k=kind: self.step_standby(k, +1),
+                          on_release=lambda k=kind: self.apply_standby(k))
+                ulbl = tk.Label(parent, text=unit, bg=CARD, fg=MUTED,
+                                font=("Microsoft YaHei UI", 8))
+                ulbl.pack(side="left", padx=(2, 0))
+                ent.bind("<FocusOut>", lambda e, k=kind: self.commit_standby(k))
+                ent.bind("<Return>", lambda e, k=kind: self.commit_standby(k))
+                self.standby_widgets += [bm, ent, bp]
+                self.standby_labels += [lbl, ulbl]
+                self.standby_entries.append(ent)
+                self.standby_buttons += [bm, bp]
+
+            standby_group(srow, "待机时间", self.var_stby_time, "time", "min")
+            standby_group(srow, "触发电平", self.var_stby_level, "level", "dBu")
 
             prow = tk.Frame(self.frame, bg=CARD)
             prow.grid(row=3, column=0, sticky="ew", padx=12, pady=(2, 1))
@@ -1196,6 +1258,10 @@ def run_gui():
                     w.configure(state=st)
                 except Exception:
                     pass
+            try:
+                self._refresh_standby_style()
+            except Exception:
+                pass
 
         def step_param(self, kind, sign):
             if self.dev is None:
@@ -1289,6 +1355,127 @@ def run_gui():
                     self.logo_scale.set(rb)
                 except Exception:
                     pass
+
+        # ---------- 自动待机时间 / 触发电平（即时写入 + 保存 + 回读校验） ----------
+        def refresh_standby(self):
+            self.var_stby_time.set(str(int(self.standby_time)))
+            self.var_stby_level.set(str(int(round(self.standby_level))))
+
+        def _refresh_standby_style(self):
+            on = self.dev is not None and bool(self.standby_enabled)
+            if self.dev is None:
+                self.standby_badge.configure(text="自动待机 —", bg="#eef1f5", fg=MUTED)
+            elif on:
+                self.standby_badge.configure(text="自动待机 开", bg="#e6f4ea", fg=OK)
+            else:
+                self.standby_badge.configure(text="自动待机 关", bg="#eef1f5", fg=MUTED)
+            st = "normal" if on else "disabled"
+            fg = INK if on else "#9aa6b5"
+            for w in self.standby_widgets:
+                try:
+                    w.configure(state=st)
+                except Exception:
+                    pass
+            for lbl in self.standby_labels:
+                lbl.configure(fg=fg)
+            for ent in self.standby_entries:
+                ent.configure(bg="#ffffff" if on else "#f1f3f6", fg=fg,
+                              disabledbackground="#f1f3f6", disabledforeground="#9aa6b5")
+            for btn in self.standby_buttons:
+                btn.configure(bg="#e7eef8" if on else "#eef1f5", fg=fg,
+                              activebackground="#d3e1f5" if on else "#eef1f5",
+                              disabledforeground="#9aa6b5")
+
+        def _draw_threshold_marker(self, c=None, W=190, H=16):
+            """在电平表上画出待机触发电平位置（dBu → 对应 dBFS 刻度）；仅图形指示，不可拖动。"""
+            if c is None:
+                c = getattr(self, "meter_canvas", None)
+            if c is None:
+                return
+            c.delete("thr")
+            if self.dev is None:
+                return
+            off = self._meter_dbu_offset
+            offset = float(off) if off is not None else 0.0
+            db_fs = float(self.standby_level) - offset
+            frac = (db_fs - METER_FLOOR_DB) / METER_SPAN_DB
+            x = int(max(0.0, min(1.0, frac)) * W)
+            color = "#d32f2f" if self.standby_enabled else "#b0bac7"
+            c.create_line(x, 0, x, H, fill=color, width=2, tags="thr")
+            c.create_polygon(x - 4, 0, x + 4, 0, x, 5, fill=color, outline="", tags="thr")
+
+        def step_standby(self, kind, sign):
+            if self.dev is None or not self.standby_enabled:
+                return
+            if kind == "time":
+                lo, hi = LIMITS["standby_time"]
+                self.standby_time = max(lo, min(hi, int(round(self.standby_time)) + sign))
+            else:
+                lo, hi = LIMITS["standby_level"]
+                self.standby_level = max(lo, min(hi, int(round(self.standby_level)) + sign))
+            self.refresh_standby()
+            self._draw_threshold_marker()
+
+        def commit_standby(self, kind):
+            if self.dev is None or not self.standby_enabled:
+                self.refresh_standby()
+                return
+            var = self.var_stby_time if kind == "time" else self.var_stby_level
+            try:
+                val = float(var.get().strip().replace(",", "."))
+            except ValueError:
+                self.refresh_standby()
+                return
+            if kind == "time":
+                lo, hi = LIMITS["standby_time"]
+                self.standby_time = int(round(min(hi, max(lo, val))))
+            else:
+                lo, hi = LIMITS["standby_level"]
+                self.standby_level = int(round(min(hi, max(lo, val))))
+            self.refresh_standby()
+            self.apply_standby(kind)
+
+        def apply_standby(self, kind):
+            if self.dev is None or not self.standby_enabled:
+                self.refresh_standby()
+                self._draw_threshold_marker()
+                return
+            if kind == "time":
+                val, saved = int(self.standby_time), int(self.standby_time_saved)
+                path, label = "/device/standby/auto_standby_time", "待机时间"
+            else:
+                val, saved = int(round(self.standby_level)), int(round(self.standby_level_saved))
+                path, label = "/device/standby/level", "触发电平"
+            if val == saved:
+                self._draw_threshold_marker()
+                return
+            conn = self.dev["conn"]
+            try:
+                ssc_write_immediate(conn, path, val)
+                rb = ssc_query(conn, path, timeout=1.5)
+                if int(round(float(rb))) != val:
+                    raise RuntimeError("回读为 %s，与写入值不一致" % rb)
+                sr = ssc_write_immediate(conn, "/device/save_settings", True)
+                if sr is not True:
+                    raise RuntimeError("save_settings 返回异常：%r" % (sr,))
+                if kind == "time":
+                    self.standby_time = val
+                    self.standby_time_saved = val
+                    self.dev["cfg"]["/device/standby/auto_standby_time"] = val
+                    log("✔ %s 待机时间已写入并保存：%d min → 回读 %s" % (self.display_name, val, rb), "ok")
+                else:
+                    self.standby_level = val
+                    self.standby_level_saved = val
+                    self.dev["cfg"]["/device/standby/level"] = val
+                    log("✔ %s 触发电平已写入并保存：%d dBu → 回读 %s" % (self.display_name, val, rb), "ok")
+            except Exception as e:
+                if kind == "time":
+                    self.standby_time = int(self.standby_time_saved)
+                else:
+                    self.standby_level = int(round(self.standby_level_saved))
+                log("⚠ %s %s写入失败：%s" % (self.display_name, label, e), "err")
+            self.refresh_standby()
+            self._draw_threshold_marker()
 
         # ---------- 闪灯识别 ----------
         def reset_flash_state(self, stop_device=False):
@@ -1704,16 +1891,17 @@ def run_gui():
                 self._meter_peak = -90.0
                 c.delete("bar")
                 c.delete("pk")
+                c.delete("thr")
                 self.meter_val_lbl.configure(text="—", fg=MUTED)
                 self.meter_volt_lbl.configure(text="")
                 return
             raw = getattr(self, "_meter_db", None)
             if raw is None:
-                target = -90.0
+                target = METER_FLOOR_DB
             elif math.isinf(raw):
-                target = -90.0
+                target = METER_FLOOR_DB
             else:
-                target = max(-90.0, min(0.0, float(raw)))
+                target = max(METER_FLOOR_DB, min(0.0, float(raw)))
             if target > self._meter_disp:
                 self._meter_disp = target
             else:
@@ -1725,18 +1913,19 @@ def run_gui():
             elif self._meter_peak_hold > 0:
                 self._meter_peak_hold -= 1
             else:
-                self._meter_peak = max(-60.0, self._meter_peak - 1.5)
+                self._meter_peak = max(METER_FLOOR_DB, self._meter_peak - 1.5)
             W, H = 190, 16
             c.delete("bar")
             c.delete("pk")
-            frac = max(0.0, min(1.0, (disp + 60.0) / 60.0))
+            frac = max(0.0, min(1.0, (disp - METER_FLOOR_DB) / METER_SPAN_DB))
             wpx = int(frac * W)
             if wpx > 0:
                 color = "#d32f2f" if disp > -6.0 else ("#e0a100" if disp > -18.0 else "#1a9e4b")
                 c.create_rectangle(0, 0, wpx, H, fill=color, outline="", tags="bar")
-            if self._meter_peak > -59.5:
-                px = int(max(0.0, min(1.0, (self._meter_peak + 60.0) / 60.0)) * W)
+            if self._meter_peak > METER_FLOOR_DB + 0.5:
+                px = int(max(0.0, min(1.0, (self._meter_peak - METER_FLOOR_DB) / METER_SPAN_DB)) * W)
                 c.create_line(px, 0, px, H, fill="#16324f", width=2, tags="pk")
+            self._draw_threshold_marker(c, W, H)
             if raw is None:
                 self._meter_txt = None
                 self.meter_val_lbl.configure(text="%6s" % "—", fg=MUTED)
@@ -1885,7 +2074,7 @@ def run_gui():
             self.info1.configure(text="序列号 %s   固件 %s   %s   自动待机 %s" % (
                 short_serial or "?",
                 cfg.get("/device/identity/version", "?"), addr,
-                cfg.get("/device/standby/enabled", "?")))
+                "开" if cfg.get("/device/standby/enabled") else "关"))
             lvl = cfg.get("/audio/out/level")
             dly = cfg.get("/audio/out/delay")
             self.local = {
@@ -1898,11 +2087,20 @@ def run_gui():
             logo = cfg.get("/ui/logo/brightness")
             self.logo_val = int(logo) if isinstance(logo, (int, float)) else 0
             self.logo_saved = self.logo_val
+            self.standby_enabled = bool(cfg.get("/device/standby/enabled"))
+            st = cfg.get("/device/standby/auto_standby_time")
+            self.standby_time = int(round(st)) if isinstance(st, (int, float)) else 90
+            sl = cfg.get("/device/standby/level")
+            self.standby_level = int(round(sl)) if isinstance(sl, (int, float)) else -76
+            self.standby_time_saved = self.standby_time
+            self.standby_level_saved = self.standby_level
             # 按检测到的型号读取预存的电平→电压换算修正值
             self._meter_dbu_offset = meter_profile_for(
                 cfg.get("/device/identity/product") or name or "")
+            self.refresh_standby()
             self.set_param_state(True)
             self.refresh_params()
+            self._draw_threshold_marker()
             for i in range(10):
                 self.model[i] = dict(enabled=self.snapshot_eq["enabled"][i],
                                      frequency=self.snapshot_eq["frequency"][i],
@@ -1938,8 +2136,18 @@ def run_gui():
             self.local = {"level": 75.0, "delay": 0.0, "phase_correction": False, "phase_invert": False}
             self.logo_val = 0
             self.logo_saved = 0
+            self.standby_enabled = False
+            self.standby_time = 90
+            self.standby_level = -76
+            self.standby_time_saved = 90
+            self.standby_level_saved = -76
+            self.refresh_standby()
             self.refresh_params()
             self.set_param_state(False)
+            try:
+                self.meter_canvas.delete("thr")
+            except Exception:
+                pass
             for i in range(10):
                 self.model[i] = dict(enabled=False, frequency=1000.0, q=1.0, boost=0.0)
                 self.refresh_row(i)
