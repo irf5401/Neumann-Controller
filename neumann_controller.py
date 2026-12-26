@@ -44,11 +44,16 @@ LIMITS = {
     "q": (0.1, 16.0),
     "boost": (-20.0, 12.0),
     "logo": (0, 100),
-    "standby_time": (0, 240),
+    "standby_time": (1, 240),
     "standby_level": (-93, -63),
 }
+STANDBY_TIME_DEFAULT = 90
+STANDBY_LEVEL_DEFAULT = -76
 METER_FLOOR_DB = -100.0
 METER_SPAN_DB = 100.0
+# 电平表轮询间隔（秒）：左右统一 5 Hz，降低连接负载同时保持响应流畅
+METER_POLL_LEFT = 0.2
+METER_POLL_RIGHT = 0.2
 
 # ---------------------------------------------------------------- 输入电平 → 实际电压换算
 # SSC /m/audio 读物为音箱校准后的输入电平（单位 dB）。
@@ -331,7 +336,7 @@ def discover(if_indices, timeout=3.0):
         t0 = time.time()
         sends = 0
         while time.time() - t0 < timeout:
-            if sends < 2 and time.time() - t0 >= sends * 0.9:
+            if sends < 3 and time.time() - t0 >= sends * 1.0:
                 for idx in joined:
                     try:
                         s6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_IF, idx)
@@ -505,6 +510,11 @@ def ssc_read_meter(conn, path="/m/audio", timeout=0.8):
     finally:
         s.close()
     txt = buf.decode("utf-8", "replace").strip()
+    return _parse_meter_text(txt)
+
+
+def _parse_meter_text(txt):
+    """解析 /m/audio 原始响应（固件会返回非标准 JSON 的 -inf）。"""
     if not txt or "error" in txt or "osc" in txt:
         raise RuntimeError(txt[:120] or "空响应")
     body = txt.rstrip("}").rstrip()
@@ -776,6 +786,13 @@ def run_gui():
 
     root = tk.Tk()
     root.title("Neumann 控制台")
+    try:
+        _base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+        _icon = os.path.join(_base, "app.ico")
+        root.iconbitmap(_icon)
+        root.iconbitmap(default=_icon)
+    except Exception:
+        pass
     root.geometry("1340x970")
     root.minsize(1180, 840)
     root.configure(bg=BG)
@@ -789,7 +806,103 @@ def run_gui():
 
     log_queue = []
     panels = []
-    state = {"ifaces": [], "scanning": False, "devices": [], "writing": False, "swapping": False}
+    state = {"ifaces": [], "scanning": False, "devices": [], "writing": False, "swapping": False,
+             "meter_feeds": {}, "meter_lock": threading.Lock()}
+
+    class MeterFeed:
+        """每只音箱一条持久 TCP 连接持续轮询 /m/audio；跨读取配置/扫描/交换保持连接不重建。"""
+        def __init__(self, conn, interval):
+            self.conn = conn
+            self.interval = interval
+            self.value = None
+            self.stop = threading.Event()
+            self.sock = None
+            self.thread = threading.Thread(target=self._loop, daemon=True)
+            self.thread.start()
+
+        def close(self):
+            self.stop.set()
+            sock = self.sock
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+            if self.thread.is_alive():
+                self.thread.join(timeout=1.2)
+
+        def _loop(self):
+            conn = self.conn
+            poll_interval = self.interval
+            sock = None
+            while not self.stop.is_set():
+                if state.get("scanning") or state.get("swapping") or state.get("writing"):
+                    self.stop.wait(0.08)
+                    continue
+                if sock is None:
+                    try:
+                        ip, port, scope = conn
+                        if ":" in ip:
+                            sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+                            sock.settimeout(0.6)
+                            sock.connect((ip, port, 0, scope or 0))
+                        else:
+                            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                            sock.settimeout(0.6)
+                            sock.connect((ip, port))
+                        sock.settimeout(0.5)
+                        if self.stop.is_set():
+                            break
+                        self.sock = sock
+                    except Exception:
+                        if sock is not None:
+                            try:
+                                sock.close()
+                            except Exception:
+                                pass
+                        sock = None
+                        self.stop.wait(0.5)
+                        continue
+                t0 = time.time()
+                try:
+                    sock.sendall(b'{"m":{"audio":null}}\r\n')
+                    buf = b""
+                    while b"\r\n" not in buf:
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            raise ConnectionError("closed")
+                        buf += chunk
+                    txt = buf.split(b"\r\n", 1)[0].decode("utf-8", "replace").strip()
+                    self.value = _parse_meter_text(txt)
+                except Exception:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+                    if self.sock is sock:
+                        self.sock = None
+                    sock = None
+                    if not self.stop.is_set():
+                        self.stop.wait(0.25)
+                    continue
+                el = time.time() - t0
+                if el < poll_interval:
+                    self.stop.wait(poll_interval - el)
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+                if self.sock is sock:
+                    self.sock = None
+
+    def get_meter_feed(conn):
+        with state["meter_lock"]:
+            feed = state["meter_feeds"].get(conn)
+            if feed is None or not feed.thread.is_alive():
+                feed = MeterFeed(conn, METER_POLL_LEFT)
+                state["meter_feeds"][conn] = feed
+            return feed
 
     # ---------------- top bar ----------------
     top = tk.Frame(root, bg="#16202c", height=58)
@@ -842,6 +955,7 @@ def run_gui():
     class Panel:
         def __init__(self, col, side_label):
             self.side_label = side_label
+            self._meter_interval = METER_POLL_LEFT if col == 0 else METER_POLL_RIGHT
             self.dev = None
             self.display_name = side_label
             self.snapshot_eq = None
@@ -894,12 +1008,12 @@ def run_gui():
             self._meter_dbu_offset = None
             self._meter_txt = None
             self.standby_enabled = False
-            self.standby_time = 90
-            self.standby_level = -76
-            self.standby_time_saved = 90
-            self.standby_level_saved = -76
-            self.var_stby_time = tk.StringVar(value="90")
-            self.var_stby_level = tk.StringVar(value="-76")
+            self.standby_time = STANDBY_TIME_DEFAULT
+            self.standby_level = STANDBY_LEVEL_DEFAULT
+            self.standby_time_saved = STANDBY_TIME_DEFAULT
+            self.standby_level_saved = STANDBY_LEVEL_DEFAULT
+            self.var_stby_time = tk.StringVar(value=str(STANDBY_TIME_DEFAULT))
+            self.var_stby_level = tk.StringVar(value=str(STANDBY_LEVEL_DEFAULT))
             self.standby_widgets = []
             self.standby_labels = []
             self.standby_entries = []
@@ -928,13 +1042,23 @@ def run_gui():
             self.meter_volt_lbl = tk.Label(mrow, text="", bg=CARD, fg=INK, width=34,
                                            font=("Consolas", 9), anchor="w")
             self.meter_volt_lbl.pack(side="left", padx=(10, 0))
-            tk.Label(mwrap, text="※ 电压值按实际型号预存数据换算；电平表长时间无响应，请断电重启音箱",
-                     bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8),
-                     anchor="w").pack(fill="x", pady=(2, 0))
+            # 电平表无响应提示：默认隐藏，仅在读数为 −∞ 时显示
+            self.meter_warn_row = tk.Frame(mwrap, bg=CARD)
+            tk.Label(self.meter_warn_row, text="电平表无响应，重启音箱可恢复", bg=CARD,
+                     fg="#d32f2f", font=("Microsoft YaHei UI", 9, "bold")).pack(side="left")
+            help_btn = tk.Canvas(self.meter_warn_row, width=18, height=18, bg=CARD,
+                                 highlightthickness=0, bd=0, cursor="hand2")
+            help_btn.create_oval(1, 1, 17, 17, fill="#fde8e8", outline="#d32f2f")
+            help_btn.create_text(9, 9, text="?", fill="#d32f2f",
+                                 font=("Microsoft YaHei UI", 9, "bold"))
+            help_btn.pack(side="left", padx=(5, 0))
+            help_btn.bind("<Button-1>", lambda e: self.show_meter_bug_help())
+            self._meter_warn_visible = False
 
-            # ---------- 自动待机时间 / 触发电平（即时写入并保存） ----------
+            # ---------- 自动待机时间 / 触发电平（暂存后随写入生效） ----------
             srow = tk.Frame(mwrap, bg=CARD)
             srow.pack(fill="x", pady=(4, 0))
+            self.standby_row = srow
             self.standby_badge = tk.Label(srow, text="自动待机 —", bg="#eef1f5", fg=MUTED,
                                           font=("Microsoft YaHei UI", 8, "bold"), padx=6, pady=1)
             self.standby_badge.pack(side="left")
@@ -948,8 +1072,7 @@ def run_gui():
                                font=("Microsoft YaHei UI", 9, "bold"),
                                disabledforeground="#9aa6b5")
                 bm.pack(side="left")
-                bind_hold(bm, lambda k=kind: self.step_standby(k, -1),
-                          on_release=lambda k=kind: self.apply_standby(k))
+                bind_hold(bm, lambda k=kind: self.step_standby(k, -1))
                 ent = tk.Entry(parent, textvariable=var, width=width, justify="center",
                                relief="solid", bd=1, highlightthickness=0,
                                font=("Consolas", 10), disabledbackground="#f1f3f6",
@@ -960,8 +1083,7 @@ def run_gui():
                                font=("Microsoft YaHei UI", 9, "bold"),
                                disabledforeground="#9aa6b5")
                 bp.pack(side="left")
-                bind_hold(bp, lambda k=kind: self.step_standby(k, +1),
-                          on_release=lambda k=kind: self.apply_standby(k))
+                bind_hold(bp, lambda k=kind: self.step_standby(k, +1))
                 ulbl = tk.Label(parent, text=unit, bg=CARD, fg=MUTED,
                                 font=("Microsoft YaHei UI", 8))
                 ulbl.pack(side="left", padx=(2, 0))
@@ -1415,6 +1537,7 @@ def run_gui():
                 self.standby_level = max(lo, min(hi, int(round(self.standby_level)) + sign))
             self.refresh_standby()
             self._draw_threshold_marker()
+            self.mark_dirty()
 
         def commit_standby(self, kind):
             if self.dev is None or not self.standby_enabled:
@@ -1433,49 +1556,8 @@ def run_gui():
                 lo, hi = LIMITS["standby_level"]
                 self.standby_level = int(round(min(hi, max(lo, val))))
             self.refresh_standby()
-            self.apply_standby(kind)
-
-        def apply_standby(self, kind):
-            if self.dev is None or not self.standby_enabled:
-                self.refresh_standby()
-                self._draw_threshold_marker()
-                return
-            if kind == "time":
-                val, saved = int(self.standby_time), int(self.standby_time_saved)
-                path, label = "/device/standby/auto_standby_time", "待机时间"
-            else:
-                val, saved = int(round(self.standby_level)), int(round(self.standby_level_saved))
-                path, label = "/device/standby/level", "触发电平"
-            if val == saved:
-                self._draw_threshold_marker()
-                return
-            conn = self.dev["conn"]
-            try:
-                ssc_write_immediate(conn, path, val)
-                rb = ssc_query(conn, path, timeout=1.5)
-                if int(round(float(rb))) != val:
-                    raise RuntimeError("回读为 %s，与写入值不一致" % rb)
-                sr = ssc_write_immediate(conn, "/device/save_settings", True)
-                if sr is not True:
-                    raise RuntimeError("save_settings 返回异常：%r" % (sr,))
-                if kind == "time":
-                    self.standby_time = val
-                    self.standby_time_saved = val
-                    self.dev["cfg"]["/device/standby/auto_standby_time"] = val
-                    log("✔ %s 待机时间已写入并保存：%d min → 回读 %s" % (self.display_name, val, rb), "ok")
-                else:
-                    self.standby_level = val
-                    self.standby_level_saved = val
-                    self.dev["cfg"]["/device/standby/level"] = val
-                    log("✔ %s 触发电平已写入并保存：%d dBu → 回读 %s" % (self.display_name, val, rb), "ok")
-            except Exception as e:
-                if kind == "time":
-                    self.standby_time = int(self.standby_time_saved)
-                else:
-                    self.standby_level = int(round(self.standby_level_saved))
-                log("⚠ %s %s写入失败：%s" % (self.display_name, label, e), "err")
-            self.refresh_standby()
             self._draw_threshold_marker()
+            self.mark_dirty()
 
         # ---------- 闪灯识别 ----------
         def reset_flash_state(self, stop_device=False):
@@ -1551,6 +1633,12 @@ def run_gui():
                 raise RuntimeError("相位校正回读不一致")
             if bool(ssc_query(conn, "/audio/in/phase_invert")) != bool(params["phase_invert"]):
                 raise RuntimeError("输入反相回读不一致")
+            rb = ssc_query(conn, "/device/standby/auto_standby_time")
+            if int(round(float(rb))) != int(round(self.standby_time)):
+                raise RuntimeError("待机时间回读不一致：%s（期望 %d）" % (rb, int(round(self.standby_time))))
+            rb = ssc_query(conn, "/device/standby/level")
+            if int(round(float(rb))) != int(round(self.standby_level)):
+                raise RuntimeError("待机触发电平回读不一致：%s（期望 %d）" % (rb, int(round(self.standby_level))))
             for key in ("enabled", "frequency", "q", "boost", "gain"):
                 rb = ssc_query(conn, "/audio/out/equalizer/" + key)
                 if not isinstance(rb, list) or len(rb) != 10:
@@ -1594,6 +1682,19 @@ def run_gui():
                     val = float(self.local[kind])
                 val = round(min(hi, max(lo, val)), dec) if dec else float(int(round(min(hi, max(lo, val)))))
                 self.local[kind] = float(val)
+            if self.dev is not None and self.standby_enabled:
+                for kind, var, lo, hi, default, attr in (
+                    ("standby_time", self.var_stby_time, LIMITS["standby_time"][0], LIMITS["standby_time"][1], self.standby_time, "standby_time"),
+                    ("standby_level", self.var_stby_level, LIMITS["standby_level"][0], LIMITS["standby_level"][1], self.standby_level, "standby_level"),
+                ):
+                    raw = var.get().strip().replace(",", ".")
+                    try:
+                        val = float(raw)
+                    except ValueError:
+                        val = float(default)
+                    setattr(self, attr, int(round(min(hi, max(lo, val)))))
+                self.refresh_standby()
+                self._draw_threshold_marker()
             self.refresh_params()
 
         def _entry_val(self, var, default, lo, hi, dec):
@@ -1623,6 +1724,15 @@ def run_gui():
             if bool(self.var_phinv.get()) != bool(sp["phase_invert"]):
                 out.append("输入反相  %s → %s" % ("开" if sp["phase_invert"] else "关",
                                                  "开" if self.var_phinv.get() else "关"))
+            if self.standby_enabled:
+                stv = int(round(self._entry_val(self.var_stby_time, self.standby_time,
+                                                LIMITS["standby_time"][0], LIMITS["standby_time"][1], 0)))
+                if stv != int(round(self.standby_time_saved)):
+                    out.append("待机时间  %d → %d min" % (int(round(self.standby_time_saved)), stv))
+                slv = int(round(self._entry_val(self.var_stby_level, self.standby_level,
+                                                LIMITS["standby_level"][0], LIMITS["standby_level"][1], 0)))
+                if slv != int(round(self.standby_level_saved)):
+                    out.append("待机触发电平  %d → %d dBu" % (int(round(self.standby_level_saved)), slv))
             for i in range(10):
                 parts = []
                 en = bool(self.vars[i]["enabled"].get())
@@ -1689,6 +1799,12 @@ def run_gui():
             params["delay"] = float(int(min(LIMITS["delay"][1], max(LIMITS["delay"][0], round(float(params["delay"]))))))
             params["level"] = round(min(LIMITS["level"][1], max(LIMITS["level"][0], float(params["level"]))), 1)
             self.local = dict(params)
+            st_time = int(round(min(LIMITS["standby_time"][1], max(LIMITS["standby_time"][0], float(self.standby_time)))))
+            st_level = int(round(min(LIMITS["standby_level"][1], max(LIMITS["standby_level"][0], float(self.standby_level)))))
+            self.standby_time = st_time
+            self.standby_level = st_level
+            self.refresh_standby()
+            self._draw_threshold_marker()
             self.refresh_params()
             # 写入前自动备份
             try:
@@ -1709,6 +1825,8 @@ def run_gui():
                     ("/audio/out/equalizer/q", payload["q"]),
                     ("/audio/out/equalizer/boost", payload["boost"]),
                     ("/audio/out/equalizer/gain", payload["gain"]),
+                    ("/device/standby/auto_standby_time", st_time),
+                    ("/device/standby/level", st_level),
                 ]
                 for path, val in writes:
                     ssc_write_immediate(conn, path, val)
@@ -1735,10 +1853,17 @@ def run_gui():
                 }
                 self.snap_params = dict(params)
                 self.local = dict(params)
+                self.standby_time_saved = st_time
+                self.standby_level_saved = st_level
+                try:
+                    self.dev["cfg"]["/device/standby/auto_standby_time"] = st_time
+                    self.dev["cfg"]["/device/standby/level"] = st_level
+                except Exception:
+                    pass
                 self.dirty = False
                 self.refresh_params()
                 self.set_status("已写入并保存 ✓（回读校验通过）", True)
-                log("✔ %s 写入完成：EQ + 参数已保存到设备，回读校验一致" % self.display_name, "ok")
+                log("✔ %s 写入完成：EQ + 参数 + 待机时间/触发电平已保存到设备，回读校验一致" % self.display_name, "ok")
                 try:
                     update_preview()
                 except Exception:
@@ -1793,6 +1918,8 @@ def run_gui():
                 ssc_write_immediate(conn, "/audio/out/equalizer/q", [round(float(x), 3) for x in se["q"]])
                 ssc_write_immediate(conn, "/audio/out/equalizer/boost", [round(float(x), 3) for x in se["boost"]])
                 ssc_write_immediate(conn, "/audio/out/equalizer/gain", [round(float(x), 3) for x in self.gain_arr])
+                ssc_write_immediate(conn, "/device/standby/auto_standby_time", int(round(self.standby_time_saved)))
+                ssc_write_immediate(conn, "/device/standby/level", int(round(self.standby_level_saved)))
                 try:
                     ssc_write_immediate(conn, "/device/save_settings", True)
                 except Exception:
@@ -1807,9 +1934,13 @@ def run_gui():
                                q=b["q"], boost=b["boost"]) for b in src.model]
             self.local = dict(src.local)
             self.gain_arr = list(src.gain_arr)
+            self.standby_time = int(round(src.standby_time))
+            self.standby_level = int(round(src.standby_level))
             for i in range(10):
                 self.refresh_row(i)
             self.refresh_params()
+            self.refresh_standby()
+            self._draw_threshold_marker()
             self.dirty = True
             self.mark_dirty()
 
@@ -1826,6 +1957,7 @@ def run_gui():
                 "· 相位校正：无（关闭）\n"
                 "· 反相输入：无（关闭）\n"
                 "· 全部 EQ：关闭；全部 EQ 频率 1000 Hz、Q=1、增益=0 dB\n"
+                "· 待机时间：90 min；触发电平：-76 dBu\n"
                 "· Logo 亮度：100（仅写入本音箱，立即生效）\n\n"
                 "还原后先保留在界面中，点击“写入此音箱 / 写入全部音箱”才会写入 DSP；另一侧不受影响。\n是否继续？" % self.display_name,
                 icon="warning", parent=root, default=messagebox.NO)
@@ -1833,55 +1965,61 @@ def run_gui():
                 return
             self.model = [dict(enabled=False, frequency=1000.0, q=1.0, boost=0.0) for _ in range(10)]
             self.local = {"level": 94.0, "delay": 0.0, "phase_correction": False, "phase_invert": False}
+            self.standby_time = STANDBY_TIME_DEFAULT
+            self.standby_level = STANDBY_LEVEL_DEFAULT
             self.dirty = True
             for i in range(10):
                 self.refresh_row(i)
             self.refresh_params()
+            self.refresh_standby()
+            self._draw_threshold_marker()
             self.logo_val = 100
             self.apply_logo(100)
             self.set_status("● 已还原默认值（未写入 DSP）", True)
-            log("✔ 已载入默认设置（仅 %s）：输出电平 94 dB、延时 0 ms、无相位校正、无反相输入、EQ 全关（频率 1000、Q 1、增益 0）、Logo 亮度 100" % self.display_name, "ok")
+            log("✔ 已载入默认设置（仅 %s）：输出电平 94 dB、延时 0 ms、无相位校正、无反相输入、EQ 全关（频率 1000、Q 1、增益 0）、待机时间 90 min、触发电平 -76 dBu、Logo 亮度 100" % self.display_name, "ok")
             try:
                 update_preview()
             except Exception:
                 pass
 
-        # ---------- 实时电平表：后台轮询 /m/audio，GUI 定时器负责绘制 ----------
+        def show_meter_bug_help(self):
+            from tkinter import messagebox
+            messagebox.showinfo(
+                "电平表无响应说明",
+                "这是已知的音箱固件问题（实测 KH 80 固件 1.3.8）。\n\n"
+                "表现：SSC 接口（/m/audio）的输入电平读数会锁死在 −∞，之后即使重新播放声音也不会恢复刷新。\n"
+                "但音箱内部的电平检测仍在工作：自动待机唤醒、声音输出、网络连接和其他参数控制都正常，"
+                "只是软件无法再查询到电平读数。\n\n"
+                "可能触发的情况：\n"
+                "• 长时间没有输入信号，或输入电平长期处于很低的本底噪声水平；\n"
+                "• 静音/有信号切换时，或软件与音箱频繁建立、断开 SSC 控制连接时；\n\n"
+                "这是固件对电平查询/上报的处理异常导致的，软件无法远程复位。\n"
+                "恢复方法：将音箱断电重启即可恢复电平显示。",
+                parent=root)
+
+        def _update_meter_warning(self, visible):
+            if not hasattr(self, "meter_warn_row"):
+                return
+            if visible:
+                if not getattr(self, "_meter_warn_visible", False):
+                    self.meter_warn_row.pack(fill="x", pady=(2, 0), before=self.standby_row)
+                    self._meter_warn_visible = True
+            else:
+                if getattr(self, "_meter_warn_visible", False):
+                    self.meter_warn_row.pack_forget()
+                    self._meter_warn_visible = False
+
+        # ---------- 实时电平表：每只音箱由 MeterFeed 保持一条持久 TCP 连接，GUI 定时器负责绘制 ----------
         def _stop_meter(self):
-            st = getattr(self, "_meter_stop", None)
-            if st is not None:
-                st.set()
-            self._meter_stop = None
+            self._meter_feed = None
 
         def _start_meter(self, conn):
-            self._stop_meter()
-            stop = threading.Event()
-            self._meter_stop = stop
+            self._meter_feed = get_meter_feed(conn)
             self._meter_db = None
             self._meter_disp = -90.0
             self._meter_peak = -90.0
             self._meter_peak_hold = 0
             self._meter_txt = None
-
-            def loop():
-                while not stop.is_set():
-                    if self.dev is None or self.dev.get("conn") != conn:
-                        break
-                    if state.get("writing"):
-                        stop.wait(0.05)
-                        continue
-                    t0 = time.time()
-                    try:
-                        val = ssc_read_meter(conn, "/m/audio")
-                    except Exception:
-                        val = None
-                    if not stop.is_set() and self.dev is not None and self.dev.get("conn") == conn:
-                        self._meter_db = val
-                    el = time.time() - t0
-                    if el < 0.1:
-                        stop.wait(0.1 - el)
-
-            threading.Thread(target=loop, daemon=True).start()
 
         def update_meter_ui(self):
             """由主线程定时调用：根据后台读数刷新数字和图形条。"""
@@ -1894,8 +2032,11 @@ def run_gui():
                 c.delete("thr")
                 self.meter_val_lbl.configure(text="—", fg=MUTED)
                 self.meter_volt_lbl.configure(text="")
+                self._update_meter_warning(False)
                 return
-            raw = getattr(self, "_meter_db", None)
+            feed = getattr(self, "_meter_feed", None)
+            raw = feed.value if feed is not None else None
+            self._update_meter_warning(raw is not None and isinstance(raw, float) and math.isinf(raw))
             if raw is None:
                 target = METER_FLOOR_DB
             elif math.isinf(raw):
@@ -2023,6 +2164,11 @@ def run_gui():
             for k in ("phase_correction", "phase_invert"):
                 if bool(self.local[k]) != bool(sp[k]):
                     return True
+            if self.standby_enabled:
+                if int(round(self.standby_time)) != int(round(self.standby_time_saved)):
+                    return True
+                if int(round(self.standby_level)) != int(round(self.standby_level_saved)):
+                    return True
             sg = se.get("gain", [])
             for i in range(min(10, len(sg))):
                 if i < len(self.gain_arr) and abs(float(self.gain_arr[i]) - float(sg[i])) > 1e-6:
@@ -2040,6 +2186,8 @@ def run_gui():
                                q=b["q"], boost=b["boost"]) for b in self.model],
                 "local": dict(self.local),
                 "gain_arr": list(self.gain_arr),
+                "standby_time": int(round(self.standby_time)),
+                "standby_level": int(round(self.standby_level)),
                 "changed": self._ui_changed(),
             }
 
@@ -2049,9 +2197,13 @@ def run_gui():
                                q=b["q"], boost=b["boost"]) for b in st["model"]]
             self.local = dict(st["local"])
             self.gain_arr = list(st["gain_arr"])
+            self.standby_time = int(round(st.get("standby_time", self.standby_time)))
+            self.standby_level = int(round(st.get("standby_level", self.standby_level)))
             for i in range(10):
                 self.refresh_row(i)
             self.refresh_params()
+            self.refresh_standby()
+            self._draw_threshold_marker()
             self.dirty = True
             self.mark_dirty()
 
@@ -2089,9 +2241,9 @@ def run_gui():
             self.logo_saved = self.logo_val
             self.standby_enabled = bool(cfg.get("/device/standby/enabled"))
             st = cfg.get("/device/standby/auto_standby_time")
-            self.standby_time = int(round(st)) if isinstance(st, (int, float)) else 90
+            self.standby_time = int(round(st)) if isinstance(st, (int, float)) else STANDBY_TIME_DEFAULT
             sl = cfg.get("/device/standby/level")
-            self.standby_level = int(round(sl)) if isinstance(sl, (int, float)) else -76
+            self.standby_level = int(round(sl)) if isinstance(sl, (int, float)) else STANDBY_LEVEL_DEFAULT
             self.standby_time_saved = self.standby_time
             self.standby_level_saved = self.standby_level
             # 按检测到的型号读取预存的电平→电压换算修正值
@@ -2137,10 +2289,10 @@ def run_gui():
             self.logo_val = 0
             self.logo_saved = 0
             self.standby_enabled = False
-            self.standby_time = 90
-            self.standby_level = -76
-            self.standby_time_saved = 90
-            self.standby_level_saved = -76
+            self.standby_time = STANDBY_TIME_DEFAULT
+            self.standby_level = STANDBY_LEVEL_DEFAULT
+            self.standby_time_saved = STANDBY_TIME_DEFAULT
+            self.standby_level_saved = STANDBY_LEVEL_DEFAULT
             self.refresh_standby()
             self.refresh_params()
             self.set_param_state(False)
@@ -2484,8 +2636,16 @@ def run_gui():
                 root.after(0, lambda: finish(ifaces, [], ["没有可用的 Up 网口"], want_idx, [], 0.0))
                 return
             t0 = time.time()
+            prev_count = len(state.get("devices") or [])
             try:
-                devs, errs = scan_and_read(use, log=log, timeout=3.2)
+                devs, errs = scan_and_read(use, log=log, timeout=5.0)
+                if (not devs or len(devs) < prev_count) and time.time() - t0 < 8.0:
+                    log("扫描到 %d 台设备，等待 1 秒后重试一次…" % len(devs))
+                    time.sleep(1.0)
+                    devs2, errs2 = scan_and_read(use, log=log, timeout=4.0)
+                    errs.extend(errs2)
+                    if len(devs2) >= len(devs):
+                        devs = devs2
             except Exception as e:
                 devs, errs = [], ["扫描异常: %s" % e]
             elapsed = time.time() - t0
@@ -2493,7 +2653,6 @@ def run_gui():
 
         def finish(ifaces, devs, errs, keep_idx, use, elapsed):
             update_iface_combo(ifaces, keep_idx=keep_idx)
-            state["scanning"] = False
             state["devices"] = devs
             scan_btn.configure(state="normal", text="扫描音箱")
             left, right = classify_devices(devs)
@@ -2505,6 +2664,7 @@ def run_gui():
                 panels[0].clear("未发现设备")
             if not right:
                 panels[1].clear("未发现设备")
+            state["scanning"] = False
             if devs:
                 status_top.configure(text="已发现 %d 台设备" % len(devs), fg="#7ee2a8")
             elif errs:
@@ -2523,7 +2683,18 @@ def run_gui():
 
     scan_btn.configure(command=do_scan)
     iface_box.bind("<<ComboboxSelected>>", lambda e: do_scan())
-    root.protocol("WM_DELETE_WINDOW", root.destroy)
+    def on_close():
+        with state["meter_lock"]:
+            feeds = list(state["meter_feeds"].values())
+            state["meter_feeds"].clear()
+        for f in feeds:
+            try:
+                f.close()
+            except Exception:
+                pass
+        root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", on_close)
 
     # 启动后自动扫描一次
     root.after(250, do_scan)
