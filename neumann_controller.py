@@ -31,6 +31,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime
 
 SERVICE = "_ssc._tcp.local"
@@ -769,6 +771,562 @@ def fmt_num(v, dec=2):
     return s if s not in ("-0", "") else "0"
 
 
+def format_eq_preset(model, device_label=""):
+    """把 10 段 PEQ 参数格式化为可读的 TXT 方案文本（# 开头为注释行）。"""
+    if len(model) != 10:
+        raise ValueError("EQ 数据必须包含 10 段 PEQ 参数")
+    label = str(device_label or "未连接设备").replace("\r", " ").replace("\n", " ").strip()
+    lines = [
+        "# Neumann Controller EQ 方案文件",
+        "# 版本: 1",
+        "# 导出时间: %s" % datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "# 设备: %s" % label,
+        "#",
+        "# 说明: 以 # 开头的行是注释；每个 Band 为一段 PEQ，共 10 段。",
+        "# 字段: Band(1-10), Enabled(1=启用/0=关闭), Frequency(Hz, 10-24000), Q(0.1-16), Gain(dB, -20-12)",
+        "# 注意: 导入只会修改界面参数，不会写入音箱；需点击“写入此音箱”或“写入全部音箱”才会写入设备。",
+        "#",
+    ]
+    for i, b in enumerate(model, 1):
+        lines += [
+            "Band: %d" % i,
+            "Enabled: %d" % (1 if b.get("enabled") else 0),
+            "Frequency: %.1f" % round(float(b["frequency"]), 1),
+            "Q: %.2f" % round(float(b["q"]), 2),
+            "Gain: %.2f" % round(float(b["boost"]), 2),
+            "",
+        ]
+    return "\n".join(lines)
+
+
+def parse_eq_preset(text):
+    """解析 TXT 格式 EQ 方案，返回 10 段 PEQ 模型；格式或范围错误时抛 ValueError。"""
+    bands = {}
+    current = None
+    for lineno, raw in enumerate(str(text).splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if ":" not in line:
+            raise ValueError("第 %d 行格式错误：应为 Key: Value" % lineno)
+        key, val = line.split(":", 1)
+        key = key.strip().lower()
+        val = val.strip()
+        if not val:
+            raise ValueError("第 %d 行字段 %s 缺少值" % (lineno, key or "?"))
+        if key == "band":
+            try:
+                idx = int(val)
+            except ValueError:
+                raise ValueError("第 %d 行 Band 必须是 1-10 的整数" % lineno)
+            if not 1 <= idx <= 10:
+                raise ValueError("第 %d 行 Band 超出范围（1-10）：%s" % (lineno, val))
+            if idx in bands:
+                raise ValueError("第 %d 行 Band %d 重复" % (lineno, idx))
+            current = {"band": idx}
+            bands[idx] = current
+            continue
+        if key == "boost":
+            key = "gain"
+        if key not in ("enabled", "frequency", "q", "gain"):
+            raise ValueError("第 %d 行未知字段：%s" % (lineno, key))
+        if current is None:
+            raise ValueError("第 %d 行字段 %s 出现在 Band 之前" % (lineno, key))
+        if key in current:
+            raise ValueError("第 %d 行字段重复：%s" % (lineno, key))
+        if key == "enabled":
+            low = val.lower()
+            if low in ("1", "true", "yes", "on", "启用", "开"):
+                current[key] = True
+            elif low in ("0", "false", "no", "off", "关闭", "关"):
+                current[key] = False
+            else:
+                raise ValueError("第 %d 行 Enabled 只能是 1/0（或 true/false）" % lineno)
+            continue
+        try:
+            num = float(val.replace(",", "."))
+        except ValueError:
+            raise ValueError("第 %d 行 %s 不是有效数字：%s" % (lineno, key, val))
+        if not math.isfinite(num):
+            raise ValueError("第 %d 行 %s 必须是有限数字" % (lineno, key))
+        if key == "frequency":
+            lo, hi = LIMITS["frequency"]
+            if not lo <= num <= hi:
+                raise ValueError("第 %d 行 Frequency 超出范围（%g - %g Hz）：%s" % (lineno, lo, hi, val))
+            num = round(num, 1)
+        elif key == "q":
+            lo, hi = LIMITS["q"]
+            if not lo <= num <= hi:
+                raise ValueError("第 %d 行 Q 超出范围（%g - %g）：%s" % (lineno, lo, hi, val))
+            num = round(num, 2)
+        else:
+            lo, hi = LIMITS["boost"]
+            if not lo <= num <= hi:
+                raise ValueError("第 %d 行 Gain 超出范围（%g - %g dB）：%s" % (lineno, lo, hi, val))
+            num = round(num, 2)
+        current[key] = num
+    if len(bands) != 10:
+        raise ValueError("需要恰好 10 组 PEQ 参数，当前找到 %d 组" % len(bands))
+    out = []
+    for idx in range(1, 11):
+        if idx not in bands:
+            raise ValueError("缺少 Band %d" % idx)
+        b = bands[idx]
+        missing = [k for k in ("enabled", "frequency", "q", "gain") if k not in b]
+        if missing:
+            raise ValueError("Band %d 缺少字段：%s" % (idx, "、".join(missing)))
+        out.append({
+            "enabled": bool(b["enabled"]),
+            "frequency": float(b["frequency"]),
+            "q": float(b["q"]),
+            "boost": float(b["gain"]),
+        })
+    return out
+
+
+# ---------------------------------------------------------------- REW 集成
+REW_REG_PATH = r"Software\JavaSoft\Prefs\room eq wizard"
+REW_API_BASE = "http://127.0.0.1:4735"
+REW_DOWNLOAD_URL = "https://www.roomeqwizard.com/"
+REW_API_DOWNLOAD_URL = "https://www.avnirvana.com/threads/rew-api-beta-releases.12981/"
+# REW 的 Java Preferences 字符串会把大写字母编码为 /X（如 /C/L/A/S/S/I/C = CLASSIC）
+REW_KH80_REG_CONFIG = {
+    "equaliser": "/Configurable /P/E/Q",
+    "eqnumregular": "10",
+    "eqnumxover": "0",
+    "eqsamplerateval": "48000",
+    "eqminfreq": "10.0",
+    "eqmaxfreq": "24000.0",
+    "eqfreqstep": "0.1",
+    "eqmingain": "-20.0",
+    "eqmaxgain": "12.0",
+    "eqgainstep": "0.1",
+    "eqminq": "0.1",
+    "eqmaxq": "16.0",
+    "eqqstep": "0.01",
+    "eqpeqformat": "/C/L/A/S/S/I/C",
+}
+
+
+def rew_file_version(path):
+    """读取 Windows PE 文件的数值版本号，返回 (major, minor, build, revision) 或 None。"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        ver = ctypes.windll.version
+        ver.GetFileVersionInfoSizeW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+        ver.GetFileVersionInfoSizeW.restype = wintypes.DWORD
+        handle = wintypes.DWORD()
+        size = ver.GetFileVersionInfoSizeW(path, ctypes.byref(handle))
+        if not size:
+            return None
+        buf = ctypes.create_string_buffer(size)
+        ver.GetFileVersionInfoW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
+        ver.GetFileVersionInfoW.restype = wintypes.BOOL
+        if not ver.GetFileVersionInfoW(path, 0, size, buf):
+            return None
+
+        class VS_FIXEDFILEINFO(ctypes.Structure):
+            _fields_ = [
+                ("dwSignature", wintypes.DWORD),
+                ("dwStrucVersion", wintypes.DWORD),
+                ("dwFileVersionMS", wintypes.DWORD),
+                ("dwFileVersionLS", wintypes.DWORD),
+            ]
+
+        ptr = ctypes.c_void_p()
+        length = wintypes.UINT()
+        ver.VerQueryValueW.argtypes = [
+            ctypes.c_void_p, wintypes.LPCWSTR,
+            ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.UINT)]
+        ver.VerQueryValueW.restype = wintypes.BOOL
+        if not ver.VerQueryValueW(buf, "\\", ctypes.byref(ptr), ctypes.byref(length)):
+            return None
+        info = ctypes.cast(ptr, ctypes.POINTER(VS_FIXEDFILEINFO)).contents
+        ms, ls = info.dwFileVersionMS, info.dwFileVersionLS
+        return ((ms >> 16) & 0xffff, ms & 0xffff, (ls >> 16) & 0xffff, ls & 0xffff)
+    except Exception:
+        return None
+
+
+def rew_version_supports_api(version):
+    return bool(version) and (version[0], version[1]) >= (5, 40)
+
+
+def find_rew_exe():
+    """查找本机安装的 REW 可执行文件；找不到返回 None。"""
+    import shutil
+    candidates = []
+    for env_name in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        base = os.environ.get(env_name)
+        if base:
+            candidates.append(os.path.join(base, "REW", "roomeqwizard.exe"))
+    found = shutil.which("roomeqwizard.exe")
+    if found:
+        candidates.append(found)
+    try:
+        import winreg
+        uninstall_roots = [
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        ]
+        for root_key, sub_key in uninstall_roots:
+            try:
+                with winreg.OpenKey(root_key, sub_key) as uk:
+                    count = winreg.QueryInfoKey(uk)[0]
+                    for i in range(count):
+                        try:
+                            sub_name = winreg.EnumKey(uk, i)
+                            with winreg.OpenKey(uk, sub_name) as sk:
+                                try:
+                                    disp = str(winreg.QueryValueEx(sk, "DisplayName")[0])
+                                except Exception:
+                                    disp = ""
+                                if "room eq wizard" not in disp.lower() and "rew" not in disp.lower():
+                                    continue
+                                for val_name in ("DisplayIcon", "InstallLocation", "UninstallString"):
+                                    try:
+                                        raw = str(winreg.QueryValueEx(sk, val_name)[0]).strip()
+                                    except Exception:
+                                        continue
+                                    raw = raw.strip('"').split(",")[0].strip('"')
+                                    if raw.lower().endswith("roomeqwizard.exe"):
+                                        candidates.append(raw)
+                                    else:
+                                        folder = raw if os.path.isdir(raw) else os.path.dirname(raw)
+                                        if folder:
+                                            candidates.append(os.path.join(folder, "roomeqwizard.exe"))
+                        except Exception:
+                            continue
+            except Exception:
+                continue
+    except Exception:
+        pass
+    for path in candidates:
+        try:
+            if path and os.path.isfile(path):
+                return os.path.abspath(path)
+        except Exception:
+            continue
+    return None
+
+
+def rew_api_request(path, method="GET", payload=None, timeout=2.5):
+    """访问 REW 本地 REST API，返回解析后的 JSON（空响应返回 None）。"""
+    url = REW_API_BASE + path
+    headers = {"Accept": "application/json"}
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", "replace").strip()
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return raw
+
+
+def rew_api_available(timeout=1.0):
+    try:
+        rew_api_request("/version", timeout=timeout)
+        return True
+    except Exception:
+        return False
+
+
+def rew_process_running():
+    try:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        r = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq roomeqwizard.exe", "/NH"],
+            capture_output=True, text=True, encoding="mbcs", errors="replace",
+            timeout=5, creationflags=flags)
+        return "roomeqwizard.exe" in (r.stdout or "").lower()
+    except Exception:
+        return False
+
+
+def _rew_log_paths():
+    base = os.path.join(os.path.expanduser("~"), "REW")
+    candidates = [os.path.join(base, "rew_output.txt")]
+    try:
+        for name in os.listdir(base):
+            if name.lower().startswith("roomeq_wizard") and name.lower().endswith(".log.txt"):
+                candidates.append(os.path.join(base, name))
+    except Exception:
+        pass
+    return candidates
+
+
+def rew_log_snapshot():
+    """记录当前 REW 日志大小，用于只检查本次启动后新写入的日志。"""
+    snap = {}
+    for path in _rew_log_paths():
+        try:
+            snap[path] = os.path.getsize(path)
+        except Exception:
+            snap[path] = 0
+    return snap
+
+
+def rew_api_unsupported_in_log(since=None, snapshot=None):
+    """检查 REW 本次启动日志是否报告不支持 API（只检查新追加内容，避免旧日志误判）。"""
+    for path in _rew_log_paths():
+        try:
+            if since is not None and os.path.getmtime(path) < since - 1.0:
+                continue
+            start = 0
+            if snapshot is not None:
+                start = int(snapshot.get(path, 0) or 0)
+                if os.path.getsize(path) < start:
+                    start = 0
+            with open(path, "rb") as f:
+                if start:
+                    f.seek(max(0, start - 200))
+                data = f.read()[-16000:].lower()
+            if b"api not supported in this build" in data:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def rew_registry_matches_config():
+    """检查 REW 注册表里的 Configurable PEQ 限值是否已经是本程序要写入的 KH80 配置。"""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REW_REG_PATH) as k:
+            for name, want in REW_KH80_REG_CONFIG.items():
+                try:
+                    got = str(winreg.QueryValueEx(k, name)[0])
+                except FileNotFoundError:
+                    return False
+                if name in ("equaliser", "eqpeqformat"):
+                    if got != want:
+                        return False
+                else:
+                    try:
+                        if abs(float(got) - float(want)) > 1e-6:
+                            return False
+                    except ValueError:
+                        if got != want:
+                            return False
+        return True
+    except Exception:
+        return False
+
+
+def write_rew_registry_config():
+    """写入 REW 的 Configurable PEQ 与 KH80 限值配置；返回被修改前的旧值快照。"""
+    import winreg
+    old_values = {}
+    with winreg.CreateKeyEx(
+            winreg.HKEY_CURRENT_USER, REW_REG_PATH, 0,
+            winreg.KEY_READ | winreg.KEY_WRITE) as k:
+        for name in REW_KH80_REG_CONFIG:
+            try:
+                old_values[name] = winreg.QueryValueEx(k, name)[0]
+            except FileNotFoundError:
+                pass
+        for name, value in REW_KH80_REG_CONFIG.items():
+            winreg.SetValueEx(k, name, 0, winreg.REG_SZ, str(value))
+    return old_values
+
+
+def _rew_find_configurable_peq(entries):
+    if isinstance(entries, dict):
+        for key in ("equalisers", "items", "entries", "data"):
+            if isinstance(entries.get(key), list):
+                entries = entries[key]
+                break
+    if not isinstance(entries, list):
+        raise RuntimeError("REW 返回的 EQ 设备列表格式异常")
+    for entry in entries:
+        if isinstance(entry, dict):
+            model = str(entry.get("model") or entry.get("name") or "")
+            if "configurable peq" in model.lower():
+                return entry
+    raise RuntimeError("REW 的 EQ 设备列表中未找到 Configurable PEQ")
+
+
+def _rew_api_change(path, payload, timeout=3.0):
+    """修改 REW 设置：优先 POST，接口不接受 POST 时尝试 PUT。"""
+    try:
+        return rew_api_request(path, method="POST", payload=payload, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        if e.code in (404, 405):
+            return rew_api_request(path, method="PUT", payload=payload, timeout=timeout)
+        detail = ""
+        try:
+            detail = e.read().decode("utf-8", "replace").strip()
+        except Exception:
+            pass
+        raise RuntimeError("REW API %s 失败：HTTP %s%s" % (
+            path, e.code, (" - " + detail) if detail else ""))
+
+
+def rew_selected_measurement_id():
+    """读取 REW 当前选中的测量序号；没有选中返回 None。"""
+    data = rew_api_request("/measurements/selected", timeout=3.0)
+    if data is None or isinstance(data, bool):
+        return None
+    if isinstance(data, (int, float)):
+        idx = int(data)
+        return idx if idx > 0 else None
+    if isinstance(data, str):
+        s = data.strip()
+        try:
+            idx = int(float(s))
+            return idx if idx > 0 else None
+        except ValueError:
+            return None
+    if isinstance(data, dict):
+        for key in ("index", "selected", "selectedIndex", "id", "measurement"):
+            if key in data:
+                try:
+                    idx = int(data[key])
+                    return idx if idx > 0 else None
+                except Exception:
+                    pass
+    return None
+
+
+def rew_apply_configurable_peq_to_selected(log_fn=None):
+    """把 REW 默认 EQ 设备和当前选中测量都设为 Configurable PEQ；部分失败返回提示而不中断。"""
+    entries = rew_api_request("/eq/equalisers", timeout=3.0)
+    entry = _rew_find_configurable_peq(entries)
+    notes = []
+    try:
+        _rew_api_change("/eq/default-equaliser", entry, timeout=3.0)
+    except Exception as e:
+        notes.append("默认 EQ 设备设置失败：%s" % e)
+        if log_fn:
+            log_fn("REW：设置默认 EQ 设备失败：%s" % e, "err")
+    mid = rew_selected_measurement_id()
+    if mid:
+        try:
+            _rew_api_change("/measurements/%d/equaliser" % mid, entry, timeout=3.0)
+            notes.insert(0, "当前测量 #%d 已切换为 Configurable PEQ" % mid)
+        except Exception as e:
+            notes.append("当前测量 #%d 切换 Configurable PEQ 失败：%s（请在 REW 中手动选择 Configurable PEQ）" % (mid, e))
+            if log_fn:
+                log_fn("REW：当前测量切换 Configurable PEQ 失败：%s" % e, "err")
+    else:
+        notes.append("已设为默认 EQ 设备 Configurable PEQ（当前没有选中的测量）")
+    return "；".join(notes)
+
+
+def rew_read_selected_filters(log_fn=None):
+    """读取 REW 当前选中测量的滤波器列表，返回 (测量序号, 原始滤波器列表)。"""
+    mid = rew_selected_measurement_id()
+    if not mid:
+        raise RuntimeError("REW 中没有选中的测量，请先在 REW 中选中已完成的测量")
+    # 如果该测量之前选的是别的 EQ 设备（例如 miniDSP Flex），自动切到 Configurable PEQ
+    try:
+        cur_eq = rew_api_request("/measurements/%d/equaliser" % mid, timeout=3.0)
+        cur_model = ""
+        if isinstance(cur_eq, dict):
+            cur_model = str(cur_eq.get("model") or cur_eq.get("name") or "")
+        if "configurable peq" not in cur_model.lower():
+            entries = rew_api_request("/eq/equalisers", timeout=3.0)
+            entry = _rew_find_configurable_peq(entries)
+            _rew_api_change("/measurements/%d/equaliser" % mid, entry, timeout=3.0)
+            if log_fn:
+                log_fn("REW：测量 #%d 的 EQ 设备已自动切换为 Configurable PEQ" % mid)
+    except Exception as e:
+        raise RuntimeError("当前测量 #%d 不是 Configurable PEQ，自动切换失败：%s" % (mid, e))
+    data = rew_api_request("/measurements/%d/filters" % mid, timeout=4.0)
+    filters = data
+    if isinstance(data, dict):
+        for key in ("filters", "filterSettings", "items"):
+            if isinstance(data.get(key), list):
+                filters = data[key]
+                break
+    if not isinstance(filters, list):
+        raise RuntimeError("REW 返回的滤波器数据格式异常")
+    return mid, filters
+
+
+def rew_filters_to_model(filters):
+    """把 REW FilterSetting 列表转换为 KH80 10 段模型；返回 (model, green_flags)。"""
+    if len(filters) > 10:
+        raise ValueError("REW 返回 %d 段滤波器，超过 KH80 的 10 段限制" % len(filters))
+    idx_ints = []
+    for item in filters:
+        if isinstance(item, dict):
+            raw_idx = item.get("index")
+            if isinstance(raw_idx, (int, float)) and not isinstance(raw_idx, bool):
+                idx_ints.append(int(raw_idx))
+    zero_based = bool(idx_ints) and min(idx_ints) == 0
+    used = {}
+    for pos, item in enumerate(filters):
+        if not isinstance(item, dict):
+            raise ValueError("REW 返回了无法识别的滤波器条目")
+        raw_idx = item.get("index")
+        if isinstance(raw_idx, (int, float)) and not isinstance(raw_idx, bool):
+            band = int(raw_idx) + (1 if zero_based else 0)
+        else:
+            band = pos + 1
+        ftype = str(item.get("type") or "").strip().lower()
+        enabled = bool(item.get("enabled", False))
+        if not enabled or ftype in ("", "none", "off", "disabled", "null"):
+            continue
+        if band < 1 or band > 10:
+            raise ValueError("REW 第 %d 段超出 KH80 的 10 段范围" % band)
+        if ftype not in ("pk", "peaking", "parametric"):
+            raise ValueError("第 %d 段滤波器类型 %r 不是 KH80 支持的参量 PEQ (PK)" % (
+                band, item.get("type")))
+        try:
+            freq = float(item.get("frequency"))
+            q = float(item.get("q"))
+            gain = float(item.get("gaindB"))
+        except (TypeError, ValueError):
+            raise ValueError("第 %d 段缺少有效的 frequency / q / gaindB" % band)
+        if not all(math.isfinite(v) for v in (freq, q, gain)):
+            raise ValueError("第 %d 段包含非有限数值" % band)
+        lo, hi = LIMITS["frequency"]
+        if freq < lo - 1e-6 or freq > hi + 1e-6:
+            raise ValueError("第 %d 段频率 %g Hz 超出 KH80 范围（%g - %g Hz）" % (
+                band, freq, lo, hi))
+        lo, hi = LIMITS["q"]
+        if q < lo - 1e-6 or q > hi + 1e-6:
+            raise ValueError("第 %d 段 Q=%g 超出 KH80 范围（%g - %g）" % (
+                band, q, lo, hi))
+        lo, hi = LIMITS["boost"]
+        if gain < lo - 1e-6 or gain > hi + 1e-6:
+            raise ValueError("第 %d 段增益 %g dB 超出 KH80 范围（%g - %+g dB）" % (
+                band, gain, lo, hi))
+        if band in used:
+            raise ValueError("REW 返回了重复的第 %d 段滤波器" % band)
+        used[band] = {
+            "frequency": round(freq, 1),
+            "q": round(q, 2),
+            "boost": round(gain, 2),
+        }
+    if not used:
+        raise ValueError("REW 当前选中的测量没有启用的 PEQ 滤波器")
+    model = []
+    green = []
+    for band in range(1, 11):
+        if band in used:
+            b = used[band]
+            model.append({"enabled": True, "frequency": b["frequency"],
+                          "q": b["q"], "boost": b["boost"]})
+            green.append(True)
+        else:
+            model.append({"enabled": False, "frequency": 1000.0, "q": 1.0, "boost": 0.0})
+            green.append(False)
+    return model, green
+
+
 # ---------------------------------------------------------------- GUI
 
 def run_gui():
@@ -807,7 +1365,7 @@ def run_gui():
     log_queue = []
     panels = []
     state = {"ifaces": [], "scanning": False, "devices": [], "writing": False, "swapping": False,
-             "meter_feeds": {}, "meter_lock": threading.Lock()}
+             "rew_busy": False, "meter_feeds": {}, "meter_lock": threading.Lock()}
 
     class MeterFeed:
         """每只音箱一条持久 TCP 连接持续轮询 /m/audio；跨读取配置/扫描/交换保持连接不重建。"""
@@ -932,7 +1490,7 @@ def run_gui():
             "关于",
             "Neumann 控制台\n\n"
             "作者：银盐卤化540\n"
-            "2026.12.26    V1.0\n\n"
+            "2027.01.01    V1.2\n\n"
             "当前仅测试了部分型号，其余型号尚待验证。",
             parent=root)
 
@@ -944,6 +1502,11 @@ def run_gui():
               relief="flat", bd=0, bg="#26384e", fg="#ffffff",
               activebackground="#36506d", activeforeground="#ffffff",
               padx=14, pady=4, cursor="hand2").pack(side="right", padx=(0, 4))
+    rew_btn = tk.Button(top, text="使用REW测量", command=lambda: use_rew_for_measurement(),
+                        font=("Microsoft YaHei UI", 9), relief="flat", bd=0,
+                        bg="#26384e", fg="#ffffff", activebackground="#36506d",
+                        activeforeground="#ffffff", padx=14, pady=4, cursor="hand2")
+    rew_btn.pack(side="right", padx=(0, 4))
 
     # ---------------- device panels ----------------
     mid = tk.Frame(root, bg=BG)
@@ -964,6 +1527,7 @@ def run_gui():
             self.flash_job = None
             self.dirty = False
             self.model = [dict(enabled=False, frequency=1000.0, q=1.0, boost=0.0) for _ in range(10)]
+            self.eq_green = [False] * 10
             self.vars = []
             self.entries = []
 
@@ -1258,6 +1822,24 @@ def run_gui():
                                            cursor="hand2", command=self.write_everywhere)
             self.write_all_btn.pack(side="left", padx=6)
 
+            preset_bar = tk.Frame(self.frame, bg=CARD)
+            preset_bar.grid(row=18, column=0, sticky="ew", padx=12, pady=(0, 6))
+            self.rew_eq_btn = tk.Button(preset_bar, text="从REW获取EQ", font=("Microsoft YaHei UI", 9),
+                                        relief="flat", bd=0, bg="#e7eef8", fg=INK, padx=8, pady=3,
+                                        cursor="hand2", command=self.import_eq_from_rew)
+            self.rew_eq_btn.pack(side="left")
+            self.export_btn = tk.Button(preset_bar, text="导出 EQ", font=("Microsoft YaHei UI", 9),
+                                        relief="flat", bd=0, bg="#e7eef8", fg=INK, padx=8, pady=3,
+                                        cursor="hand2", command=self.export_eq_preset)
+            self.export_btn.pack(side="left", padx=(6, 0))
+            self.import_btn = tk.Button(preset_bar, text="导入 EQ", font=("Microsoft YaHei UI", 9),
+                                        relief="flat", bd=0, bg="#e7eef8", fg=INK, padx=8, pady=3,
+                                        cursor="hand2", command=self.import_eq_preset)
+            self.import_btn.pack(side="left", padx=(6, 0))
+            self.preset_lbl = tk.Label(preset_bar, text="", bg=CARD, fg=MUTED,
+                                       font=("Microsoft YaHei UI", 8), anchor="w")
+            self.preset_lbl.pack(side="left", padx=(8, 0))
+
             for i in range(10):
                 self.refresh_row(i)
                 self.set_row_state(i, False)
@@ -1275,6 +1857,13 @@ def run_gui():
             v["frequency"].set(fmt_num(m["frequency"], 1))
             v["q"].set(fmt_num(m["q"], 2))
             v["boost"].set(fmt_num(m["boost"], 1))
+            green = bool(getattr(self, "eq_green", [False] * 10)[i])
+            fg = OK if green else INK
+            for kind in ("frequency", "q", "boost"):
+                try:
+                    self.entries[i][kind].configure(fg=fg)
+                except Exception:
+                    pass
 
         def set_row_state(self, i, enabled_rows):
             st = "normal" if enabled_rows else "disabled"
@@ -1932,6 +2521,7 @@ def run_gui():
             """把另一只音箱的当前编辑模型（EQ + 参数）复制到本面板（不写设备）。"""
             self.model = [dict(enabled=b["enabled"], frequency=b["frequency"],
                                q=b["q"], boost=b["boost"]) for b in src.model]
+            self.eq_green = list(getattr(src, "eq_green", [False] * 10))
             self.local = dict(src.local)
             self.gain_arr = list(src.gain_arr)
             self.standby_time = int(round(src.standby_time))
@@ -1943,6 +2533,10 @@ def run_gui():
             self._draw_threshold_marker()
             self.dirty = True
             self.mark_dirty()
+            try:
+                self.preset_lbl.configure(text="")
+            except Exception:
+                pass
 
         def reset_default(self):
             """二次确认后，把本面板的待写入值还原为规定的默认设置。"""
@@ -1964,6 +2558,7 @@ def run_gui():
             if not ok:
                 return
             self.model = [dict(enabled=False, frequency=1000.0, q=1.0, boost=0.0) for _ in range(10)]
+            self.eq_green = [False] * 10
             self.local = {"level": 94.0, "delay": 0.0, "phase_correction": False, "phase_invert": False}
             self.standby_time = STANDBY_TIME_DEFAULT
             self.standby_level = STANDBY_LEVEL_DEFAULT
@@ -1977,6 +2572,106 @@ def run_gui():
             self.apply_logo(100)
             self.set_status("● 已还原默认值（未写入 DSP）", True)
             log("✔ 已载入默认设置（仅 %s）：输出电平 94 dB、延时 0 ms、无相位校正、无反相输入、EQ 全关（频率 1000、Q 1、增益 0）、待机时间 90 min、触发电平 -76 dBu、Logo 亮度 100" % self.display_name, "ok")
+            try:
+                update_preview()
+            except Exception:
+                pass
+            try:
+                self.preset_lbl.configure(text="")
+            except Exception:
+                pass
+
+        def export_eq_preset(self):
+            """把当前界面的 10 段 PEQ 导出为 TXT 方案（不写音箱）。"""
+            from tkinter import filedialog, messagebox
+            try:
+                self.sync_from_entries()
+            except Exception:
+                pass
+            model_name = str(self.model_lbl.cget("text") or "preset")
+            safe = "".join(ch for ch in model_name if ch.isalnum() or ch in "-_") or "preset"
+            path = filedialog.asksaveasfilename(
+                parent=root, title="导出 EQ 方案",
+                defaultextension=".txt", initialfile="EQ_%s.txt" % safe,
+                filetypes=[("EQ 方案 (*.txt)", "*.txt"), ("所有文件", "*.*")])
+            if not path:
+                return
+            label = "%s %s" % (self.display_name, model_name)
+            try:
+                content = format_eq_preset(self.model, label)
+                with open(path, "w", encoding="utf-8-sig", newline="\n") as f:
+                    f.write(content)
+            except Exception as e:
+                messagebox.showerror("导出 EQ 方案失败", str(e), parent=root)
+                log("⚠ 导出 EQ 方案失败：%s" % e, "err")
+                return
+            fname = os.path.basename(path)
+            self.preset_lbl.configure(text="已导出：%s" % fname)
+            log("✔ 已导出 EQ 方案 %s（仅导出界面参数）" % fname, "ok")
+
+        def import_eq_preset(self):
+            """导入 TXT 格式 EQ 方案：只修改界面上的 10 段 PEQ，不写入音箱。"""
+            from tkinter import filedialog, messagebox
+            if state.get("writing"):
+                log("⚠ 正在写入中，请稍候再导入 EQ 方案", "err")
+                return
+            path = filedialog.askopenfilename(
+                parent=root, title="导入 EQ 方案",
+                filetypes=[("EQ 方案 (*.txt)", "*.txt"), ("所有文件", "*.*")])
+            if not path:
+                return
+            fname = os.path.basename(path)
+            try:
+                with open(path, "r", encoding="utf-8-sig") as f:
+                    text = f.read()
+                imported = parse_eq_preset(text)
+            except Exception as e:
+                messagebox.showerror("导入 EQ 方案失败", "无法导入 %s：\n%s" % (fname, e), parent=root)
+                log("⚠ 导入 EQ 方案失败（%s）：%s" % (fname, e), "err")
+                return
+            self.model = [dict(b) for b in imported]
+            self.eq_green = [False] * 10
+            for i in range(10):
+                self.refresh_row(i)
+            self.dirty = True
+            self.set_status("● 已导入 EQ 方案（未写入 DSP）", True)
+            self.preset_lbl.configure(text="已导入：%s" % fname)
+            log("✔ 已导入 EQ 方案 %s（仅修改界面参数，未写入音箱）" % fname, "ok")
+            try:
+                update_preview()
+            except Exception:
+                pass
+
+        def import_eq_from_rew(self):
+            """从 REW 当前选中的测量读取 EQ：只更新本面板界面参数，不写入音箱。"""
+            from tkinter import messagebox
+            if state.get("writing"):
+                log("⚠ 正在写入中，请稍候再从 REW 获取 EQ", "err")
+                return
+            try:
+                if not rew_api_available(timeout=1.0):
+                    raise RuntimeError(
+                        "未连接到 REW API（127.0.0.1:4735）。\n"
+                        "请先点击顶部“使用REW测量”，或在 REW 中开启 API 并打开已完成的测量。")
+                mid, filters = rew_read_selected_filters(log_fn=log)
+                new_model, green = rew_filters_to_model(filters)
+            except Exception as e:
+                messagebox.showerror("从 REW 获取 EQ 失败", str(e), parent=root)
+                log("⚠ %s 从 REW 获取 EQ 失败：%s" % (self.display_name, e), "err")
+                return
+            self.model = [dict(b) for b in new_model]
+            self.eq_green = list(green)
+            for i in range(10):
+                self.refresh_row(i)
+            self.dirty = True
+            self.set_status("● 已从 REW 导入 EQ（未写入 DSP）", True)
+            try:
+                self.preset_lbl.configure(text="已从 REW 导入（测量 #%d）" % mid)
+            except Exception:
+                pass
+            enabled_count = sum(1 for x in green if x)
+            log("✔ %s 已从 REW 获取 EQ（测量 #%d）：%d 段启用，其余恢复为未启用 1000Hz/Q=1/0dB；仅修改界面参数，未写入音箱" % (
+                self.display_name, mid, enabled_count), "ok")
             try:
                 update_preview()
             except Exception:
@@ -2184,6 +2879,7 @@ def run_gui():
             return {
                 "model": [dict(enabled=b["enabled"], frequency=b["frequency"],
                                q=b["q"], boost=b["boost"]) for b in self.model],
+                "eq_green": list(getattr(self, "eq_green", [False] * 10)),
                 "local": dict(self.local),
                 "gain_arr": list(self.gain_arr),
                 "standby_time": int(round(self.standby_time)),
@@ -2195,6 +2891,7 @@ def run_gui():
             """在重新读取设备配置之后，把交换过来的未保存当前参数覆盖到本面板（保留为未写入状态）。"""
             self.model = [dict(enabled=b["enabled"], frequency=b["frequency"],
                                q=b["q"], boost=b["boost"]) for b in st["model"]]
+            self.eq_green = list(st.get("eq_green", [False] * 10))
             self.local = dict(st["local"])
             self.gain_arr = list(st["gain_arr"])
             self.standby_time = int(round(st.get("standby_time", self.standby_time)))
@@ -2213,8 +2910,13 @@ def run_gui():
             cfg = dev["cfg"]
             self.snapshot_eq = eq_from_cfg(cfg)
             self.gain_arr = list(self.snapshot_eq.get("gain", [0.0] * 10))
+            self.eq_green = [False] * 10
             self.dirty = False
             self.set_status("", True)
+            try:
+                self.preset_lbl.configure(text="")
+            except Exception:
+                pass
             name = cfg.get("/device/name") or dev["txt"].get("model", "")
             short_serial = str(cfg.get("/device/identity/serial", "")).rstrip("0")
             self.display_name = "%s (%s)" % (self.side_label, short_serial or name or "?")
@@ -2280,8 +2982,13 @@ def run_gui():
             self.snapshot_eq = None
             self.snap_params = None
             self.gain_arr = [0.0] * 10
+            self.eq_green = [False] * 10
             self.dirty = False
             self.set_status("", True)
+            try:
+                self.preset_lbl.configure(text="")
+            except Exception:
+                pass
             self.title.configure(text=self.side_label)
             self.model_lbl.configure(text="")
             self.info1.configure(text=msg)
@@ -2675,6 +3382,134 @@ def run_gui():
                 log("⚠ 扫描异常：" + e, "err")
             log("扫描完成，用时 %.1fs，使用网口 ifIndex=%s" % (elapsed, use), "ok")
             root.update_idletasks()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def use_rew_for_measurement():
+        """查找/配置并以 API 方式启动 REW；REW 未安装时提示官方下载地址。"""
+        from tkinter import messagebox
+        if state.get("rew_busy"):
+            return
+        if state.get("scanning") or state.get("writing") or state.get("swapping"):
+            log("⚠ 当前正在扫描/写入/交换，请稍后再使用 REW 测量", "err")
+            return
+        exe = find_rew_exe()
+        if not exe:
+            messagebox.showinfo(
+                "未检测到 REW 5.40",
+                "未在本机检测到 REW 5.40 版本。\n\n"
+                "请下载 REW 5.40 版本：\n%s\n\n"
+                "安装完成后再次点击“使用REW测量”。" % REW_API_DOWNLOAD_URL,
+                parent=root)
+            log("⚠ 未检测到 REW 5.40，请下载：%s" % REW_API_DOWNLOAD_URL, "err")
+            return
+        rew_ver = rew_file_version(exe)
+        if not rew_version_supports_api(rew_ver):
+            ver_text = ".".join(str(x) for x in rew_ver[:2]) if rew_ver else "未知"
+            messagebox.showinfo(
+                "REW 版本不支持 API",
+                "检测到 REW 版本为 %s，需要 5.40 或更新版本才能使用本地 API。\n\n"
+                "请下载 REW 5.40 版本：\n%s" % (ver_text, REW_API_DOWNLOAD_URL),
+                parent=root)
+            log("⚠ REW 版本 %s 不支持 API，请下载 5.40 版本：%s" % (
+                ver_text, REW_API_DOWNLOAD_URL), "err")
+            return
+
+        def finish_launch(ok, msg):
+            state["rew_busy"] = False
+            try:
+                rew_btn.configure(state="normal", text="使用REW测量")
+            except Exception:
+                pass
+            if ok:
+                status_top.configure(text="REW 已就绪（API）", fg="#7ee2a8")
+                log("✔ REW API 已就绪：%s" % msg, "ok")
+                messagebox.showinfo(
+                    "REW 已就绪",
+                    "REW 已以 API 模式启动，Configurable PEQ 已按 KH80 限值配置。\n\n"
+                    "请在 REW 中对已完成的测量设置目标曲线并生成 EQ，"
+                    "然后回到本程序点击对应音箱的“从REW获取EQ”。\n\n%s" % (msg or ""),
+                    parent=root)
+            else:
+                status_top.configure(text="启动 REW 失败", fg="#ffb4a8")
+                log("⚠ 启动 REW 失败：%s" % msg, "err")
+                messagebox.showerror("启动 REW 失败", msg, parent=root)
+
+        if rew_api_available(timeout=0.8):
+            if not rew_registry_matches_config():
+                messagebox.showinfo(
+                    "REW 正在运行",
+                    "检测到 REW 已在运行，但其 Configurable PEQ 限值尚未设为 KH80 配置。\n\n"
+                    "请先保存并关闭 REW，然后再次点击“使用REW测量”，"
+                    "程序会自动写入 KH80 限值并以 API 方式重新启动 REW。",
+                    parent=root)
+                log("⚠ REW 正在运行但限值未匹配，请关闭 REW 后重试", "err")
+                return
+            state["rew_busy"] = True
+            rew_btn.configure(state="disabled", text="连接 REW…")
+            status_top.configure(text="正在连接 REW…", fg="#ffd28a")
+            log("REW：检测到 API 已就绪，正在确认 Configurable PEQ…")
+
+            def worker_existing():
+                try:
+                    msg = rew_apply_configurable_peq_to_selected(log)
+                    root.after(0, lambda m=msg: finish_launch(True, m))
+                except Exception as e:
+                    err = str(e)
+                    root.after(0, lambda m=err: finish_launch(False, m))
+
+            threading.Thread(target=worker_existing, daemon=True).start()
+            return
+
+        if rew_process_running():
+            messagebox.showinfo(
+                "REW 正在运行",
+                "检测到 REW 正在运行，但没有开启本地 API。\n\n"
+                "请先保存并关闭 REW，然后再次点击“使用REW测量”，"
+                "程序会自动配置并以 API 方式启动 REW。",
+                parent=root)
+            log("⚠ 检测到 REW 正在运行但未开启 API，请关闭后重试", "err")
+            return
+
+        state["rew_busy"] = True
+        rew_btn.configure(state="disabled", text="启动 REW…")
+        status_top.configure(text="正在配置并启动 REW…", fg="#ffd28a")
+        log("REW：正在写入 Configurable PEQ 的 KH80 限值配置…")
+
+        def worker():
+            try:
+                old = write_rew_registry_config()
+                log("REW：已写入 KH80 限值配置（原 equaliser=%s）" % (old.get("equaliser", "<无>"),))
+                log_snapshot = rew_log_snapshot()
+                t_launch = time.time()
+                proc = subprocess.Popen([exe, "-api"], cwd=os.path.dirname(exe))
+                log("REW：已以 API 模式启动 %s，等待 API 就绪…" % exe)
+                deadline = time.time() + 35.0
+                ready = False
+                while time.time() < deadline:
+                    if rew_api_available(timeout=0.8):
+                        ready = True
+                        break
+                    if rew_api_unsupported_in_log(t_launch, log_snapshot):
+                        try:
+                            if proc.poll() is None:
+                                proc.terminate()
+                        except Exception:
+                            pass
+                        raise RuntimeError(
+                            "当前安装的 REW 版本不支持本地 API（日志提示：API not supported in this build）。\n\n"
+                            "请下载 REW 5.40 版本后重试：\n%s"
+                            % REW_API_DOWNLOAD_URL)
+                    if proc.poll() is not None:
+                        raise RuntimeError("REW 启动后立即退出（退出码 %s），未能开启本地 API。" % proc.returncode)
+                    time.sleep(0.5)
+                if not ready:
+                    raise RuntimeError("等待 REW API 启动超时（127.0.0.1:4735 未就绪）")
+                msg = rew_apply_configurable_peq_to_selected(log)
+                root.after(0, lambda m=msg: finish_launch(True, m))
+            except Exception as e:
+                err = str(e)
+                root.after(0, lambda m=err: finish_launch(False, m))
 
         threading.Thread(target=worker, daemon=True).start()
 
