@@ -1,6 +1,6 @@
 # Neumann Controller
 
-Neumann Controller 是一款基于森海塞尔 SSC 协议的 Windows 桌面控制工具，支持读取并调整监听音箱的输出电平、延时、相位、10 段 EQ、Logo 亮度，并提供实时输入电平显示、EQ 方案导入导出以及 REW 测量软件联动。只需下载 `setup.exe`，安装即可使用。目前仅测试了 KH80，其他型号尚待验证。作者：银盐卤化540。
+Neumann Controller 是一款基于森海塞尔 SSC 协议的 Windows 桌面控制工具，支持读取并调整监听音箱的输出电平、延时、相位、10 段 EQ、Logo 亮度，并提供实时输入电平与音箱温度显示、EQ 方案导入导出以及 REW 测量软件联动。只需下载 `setup.exe`，安装即可使用。目前仅测试了 KH80，其他型号尚待验证。作者：银盐卤化540。
 
 ## 下载与安装
 
@@ -12,7 +12,7 @@ Neumann Controller 是一款基于森海塞尔 SSC 协议的 Windows 桌面控�
 ## 功能
 
 - 自动发现同一网络中的 SSC 音箱（mDNS / DNS-SD，TCP 45）
-- 实时输入电平显示（dBFS、有效值电压、dBu、dBV）
+- 实时输入电平显示（dBFS、有效值电压、dBu、dBV）与音箱温度显示（每 1 秒读取一次）
 - 自动待机时间与触发电平调节（步进 1，支持长按连续调节；触发电平位置显示在电平表上，自动待机关闭时置灰）
 - 输出电平、延时、相位校正、输入反相、10 段参量 EQ
 - Logo 亮度调节（即时生效）、闪灯识别、左右交换
@@ -44,6 +44,7 @@ Neumann Controller 是一款基于森海塞尔 SSC 协议的 Windows 桌面控�
 
 - 当前仅测试了 KH80；其他预存型号的数据仅供参考，尚未逐一验证。
 - 若电平表读数锁死在 −∞，请先确保音箱有输入信号，再断电重启音箱；详细原因、MA1 的处理方式和规避方法见 [LEVEL_METER_NEG_INF.md](LEVEL_METER_NEG_INF.md)。
+- 音箱可读取/可操作参数的详细中文说明见 [KH80_SSC_FUNCTIONS_ZH.md](KH80_SSC_FUNCTIONS_ZH.md)。
 - 左右位置映射与备份文件保存在程序安装目录（`sides.json`、`backups/`）。
 - 使用 REW 联动功能前请确认安装的是支持 API 的 REW 5.40 或更新版本；旧版 REW 启动 `-api` 会提示 `API not supported in this build`。
 

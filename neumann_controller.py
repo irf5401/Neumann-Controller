@@ -25,6 +25,7 @@ import argparse
 import json
 import math
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -53,9 +54,9 @@ STANDBY_TIME_DEFAULT = 90
 STANDBY_LEVEL_DEFAULT = -76
 METER_FLOOR_DB = -100.0
 METER_SPAN_DB = 100.0
-# 电平表轮询间隔（秒）：左右统一 5 Hz，降低连接负载同时保持响应流畅
-METER_POLL_LEFT = 0.2
-METER_POLL_RIGHT = 0.2
+# 电平表轮询间隔（秒）：与 KH-Control 一致，左右统一 1 Hz
+METER_POLL_LEFT = 1.0
+METER_POLL_RIGHT = 1.0
 
 # ---------------------------------------------------------------- 输入电平 → 实际电压换算
 # SSC /m/audio 读物为音箱校准后的输入电平（单位 dB）。
@@ -529,6 +530,34 @@ def _parse_meter_text(txt):
     if tok in ("inf", "infinity"):
         return float("inf")
     return float(tok)
+
+
+def _parse_meter_and_temperature(txt):
+    """解析同时查询 m/audio 和 device/temperature 的 SSC 响应，返回 (音频电平, 温度开尔文)。"""
+    if not txt or "error" in txt or "osc" in txt:
+        raise RuntimeError(txt[:120] or "空响应")
+    s = txt.strip()
+    # 固件返回的 -inf / inf 不是标准 JSON，转成 Python json 可识别的写法
+    s = re.sub(r'(?i)(?<![A-Za-z0-9_])-inf(?:inity)?\b', '-Infinity', s)
+    s = re.sub(r'(?i)(?<![A-Za-z0-9_])inf(?:inity)?\b', 'Infinity', s)
+    try:
+        obj = json.loads(s)
+    except Exception:
+        return _parse_meter_text(txt), None
+    audio = None
+    temp_k = None
+    if isinstance(obj, dict):
+        m = obj.get("m")
+        if isinstance(m, dict):
+            v = m.get("audio")
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                audio = float(v)
+        dev = obj.get("device")
+        if isinstance(dev, dict):
+            v = dev.get("temperature")
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                temp_k = float(v)
+    return audio, temp_k
 
 
 # 写入白名单：只允许以下已经实测确认的 SSC 路径
@@ -1368,11 +1397,12 @@ def run_gui():
              "rew_busy": False, "meter_feeds": {}, "meter_lock": threading.Lock()}
 
     class MeterFeed:
-        """每只音箱一条持久 TCP 连接持续轮询 /m/audio；跨读取配置/扫描/交换保持连接不重建。"""
+        """每只音箱一条持久 TCP 连接持续轮询输入电平和温度；跨读取配置/扫描/交换保持连接不重建。"""
         def __init__(self, conn, interval):
             self.conn = conn
             self.interval = interval
             self.value = None
+            self.temperature_c = None
             self.stop = threading.Event()
             self.sock = None
             self.thread = threading.Thread(target=self._loop, daemon=True)
@@ -1423,7 +1453,7 @@ def run_gui():
                         continue
                 t0 = time.time()
                 try:
-                    sock.sendall(b'{"m":{"audio":null}}\r\n')
+                    sock.sendall(b'{"m":{"audio":null},"device":{"temperature":null}}\r\n')
                     buf = b""
                     while b"\r\n" not in buf:
                         chunk = sock.recv(4096)
@@ -1431,7 +1461,9 @@ def run_gui():
                             raise ConnectionError("closed")
                         buf += chunk
                     txt = buf.split(b"\r\n", 1)[0].decode("utf-8", "replace").strip()
-                    self.value = _parse_meter_text(txt)
+                    audio_val, temp_k = _parse_meter_and_temperature(txt)
+                    self.value = audio_val
+                    self.temperature_c = (temp_k - 273.15) if temp_k is not None else None
                 except Exception:
                     try:
                         sock.close()
@@ -1490,7 +1522,7 @@ def run_gui():
             "关于",
             "Neumann 控制台\n\n"
             "作者：银盐卤化540\n"
-            "2027.01.01    V1.2\n\n"
+            "2027.01.02    V1.3\n\n"
             "当前仅测试了部分型号，其余型号尚待验证。",
             parent=root)
 
@@ -1606,6 +1638,12 @@ def run_gui():
             self.meter_volt_lbl = tk.Label(mrow, text="", bg=CARD, fg=INK, width=34,
                                            font=("Consolas", 9), anchor="w")
             self.meter_volt_lbl.pack(side="left", padx=(10, 0))
+            temp_row = tk.Frame(mwrap, bg=CARD)
+            temp_row.pack(fill="x", pady=(1, 0))
+            self.meter_temp_lbl = tk.Label(temp_row, text="音箱温度：—", bg=CARD, fg=MUTED,
+                                           font=("Microsoft YaHei UI", 9), anchor="w")
+            self.meter_temp_lbl.pack(side="left")
+            self._meter_temp_text = None
             # 电平表无响应提示：默认隐藏，仅在读数为 −∞ 时显示
             self.meter_warn_row = tk.Frame(mwrap, bg=CARD)
             tk.Label(self.meter_warn_row, text="电平表无响应，重启音箱可恢复", bg=CARD,
@@ -2715,6 +2753,7 @@ def run_gui():
             self._meter_peak = -90.0
             self._meter_peak_hold = 0
             self._meter_txt = None
+            self._meter_temp_text = None
 
         def update_meter_ui(self):
             """由主线程定时调用：根据后台读数刷新数字和图形条。"""
@@ -2727,10 +2766,18 @@ def run_gui():
                 c.delete("thr")
                 self.meter_val_lbl.configure(text="—", fg=MUTED)
                 self.meter_volt_lbl.configure(text="")
+                if getattr(self, "_meter_temp_text", None) != "音箱温度：—":
+                    self._meter_temp_text = "音箱温度：—"
+                    self.meter_temp_lbl.configure(text="音箱温度：—", fg=MUTED)
                 self._update_meter_warning(False)
                 return
             feed = getattr(self, "_meter_feed", None)
             raw = feed.value if feed is not None else None
+            temp_c = getattr(feed, "temperature_c", None) if feed is not None else None
+            temp_text = "音箱温度：—" if temp_c is None else "音箱温度：%.0f °C" % temp_c
+            if getattr(self, "_meter_temp_text", None) != temp_text:
+                self._meter_temp_text = temp_text
+                self.meter_temp_lbl.configure(text=temp_text, fg=MUTED if temp_c is None else INK)
             self._update_meter_warning(raw is not None and isinstance(raw, float) and math.isinf(raw))
             if raw is None:
                 target = METER_FLOOR_DB
@@ -2977,6 +3024,11 @@ def run_gui():
             self.meter_val_lbl.configure(text="%6s" % "—", fg=MUTED)
             self.meter_volt_lbl.configure(
                 text="%7s %s  %6s dBu  %6s dBV" % ("—", "V ", "—", "—"), fg=MUTED)
+            try:
+                self._meter_temp_text = "音箱温度：—"
+                self.meter_temp_lbl.configure(text="音箱温度：—", fg=MUTED)
+            except Exception:
+                pass
             self.dev = None
             self.display_name = self.side_label
             self.snapshot_eq = None
